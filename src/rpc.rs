@@ -24,6 +24,8 @@ pub enum RpcError {
     XidMismatch,
     #[error("RPC call timed out")]
     Timeout,
+    #[error("RPC timeout must be greater than zero")]
+    InvalidTimeout,
     #[error("RPC connection is unusable after an earlier transport/protocol failure")]
     ConnectionPoisoned,
     #[error("RPC record exceeded the {0}-byte safety limit")]
@@ -65,6 +67,20 @@ impl RpcClient {
             rpc_timeout,
             poisoned: false,
         })
+    }
+
+    /// Change the idle timeout used by subsequent RPC stream operations.
+    ///
+    /// This is deliberately separate from the TCP connection timeout: a
+    /// driver may use a short deadline while establishing a session, then a
+    /// longer deadline for commands that legitimately take the instrument
+    /// more time to process.
+    pub(crate) fn set_rpc_timeout(&mut self, rpc_timeout: Duration) -> Result<(), RpcError> {
+        if rpc_timeout.is_zero() {
+            return Err(RpcError::InvalidTimeout);
+        }
+        self.rpc_timeout = rpc_timeout;
+        Ok(())
     }
 
     fn next_xid(&mut self) -> u32 {

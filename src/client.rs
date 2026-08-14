@@ -32,6 +32,7 @@ const RX_END: u32 = 4;
 // limits.  This is the same upper bound used by python-vxi11 and async-vxi11.
 const MAX_RECV_SIZE_CAP: u32 = 1024 * 1024;
 const MAX_READ_CHUNK: u32 = 1024 * 1024;
+const DEFAULT_IO_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
 #[repr(u32)]
@@ -125,6 +126,7 @@ pub struct DeviceClient {
     rpc: Option<RpcClient>,
     link_id: u32,
     max_recv_size: u32,
+    io_timeout_ms: u32,
     io_incomplete: bool,
 }
 
@@ -147,6 +149,7 @@ impl DeviceClient {
         device: &str,
         overall_timeout: Duration,
     ) -> DeviceResult<Self> {
+        let connect_timeout_ms = duration_to_vxi11_millis(overall_timeout)?;
         let mut pm = PortMapperClient::connect_with_timeout(host, overall_timeout).await?;
         let port = pm
             .get_port(Mapping::tcp(DEVICE_CORE, DEVICE_CORE_VERSION))
@@ -173,7 +176,7 @@ impl DeviceClient {
             NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed) as i32,
         ); // client id
         write_bool(&mut payload, false); // lock device
-        write_u32(&mut payload, 10_000); // lock timeout
+        write_u32(&mut payload, connect_timeout_ms); // create-link lock timeout
         write_string(&mut payload, device);
 
         let reply = rpc.call(CREATE_LINK, &payload).await?;
@@ -188,12 +191,32 @@ impl DeviceClient {
             ));
         }
 
+        // The connection deadline only covers discovery, TCP setup, and
+        // create-link. Subsequent calls use their own independently mutable
+        // operation/I/O timeout.
+        rpc.set_rpc_timeout(DEFAULT_IO_TIMEOUT)?;
+
         Ok(Self {
             rpc: Some(rpc),
             link_id,
             max_recv_size,
+            io_timeout_ms: duration_to_vxi11_millis(DEFAULT_IO_TIMEOUT)?,
             io_incomplete: false,
         })
+    }
+
+    /// Set the timeout for subsequent VXI-11 device operations.
+    ///
+    /// The same value is applied both to the local RPC stream idle deadline
+    /// and to the protocol-level `io_timeout`/`lock_timeout` fields sent to
+    /// the instrument. Sub-millisecond values are rounded up so a non-zero
+    /// Rust duration can never become a zero (infinite on some servers)
+    /// VXI-11 timeout.
+    pub fn set_io_timeout(&mut self, io_timeout: Duration) -> DeviceResult<()> {
+        let io_timeout_ms = duration_to_vxi11_millis(io_timeout)?;
+        self.rpc()?.set_rpc_timeout(io_timeout)?;
+        self.io_timeout_ms = io_timeout_ms;
+        Ok(())
     }
 
     fn rpc(&mut self) -> DeviceResult<&mut RpcClient> {
@@ -256,8 +279,8 @@ impl DeviceClient {
     async fn write_chunk(&mut self, data: &[u8], is_last: bool) -> DeviceResult<u32> {
         let mut payload = BytesMut::with_capacity(32 + data.len());
         write_u32(&mut payload, self.link_id);
-        write_u32(&mut payload, 10_000); // io timeout
-        write_u32(&mut payload, 10_000); // lock timeout
+        write_u32(&mut payload, self.io_timeout_ms); // io timeout
+        write_u32(&mut payload, self.io_timeout_ms); // lock timeout
         // Only the final block completes the VXI-11 message.  Marking every
         // block END makes an arbitrary-wave upload look like many independent
         // (and mostly malformed) SCPI commands to the instrument.
@@ -296,8 +319,8 @@ impl DeviceClient {
             let mut payload = BytesMut::with_capacity(32);
             write_u32(&mut payload, self.link_id);
             write_u32(&mut payload, request_size);
-            write_u32(&mut payload, 10_000);
-            write_u32(&mut payload, 10_000);
+            write_u32(&mut payload, self.io_timeout_ms);
+            write_u32(&mut payload, self.io_timeout_ms);
             write_u32(&mut payload, 0);
             write_u32(&mut payload, 0); // term char
 
@@ -341,8 +364,8 @@ impl DeviceClient {
         let mut payload = BytesMut::with_capacity(16);
         write_u32(&mut payload, self.link_id);
         write_u32(&mut payload, 0);
-        write_u32(&mut payload, 10_000);
-        write_u32(&mut payload, 10_000);
+        write_u32(&mut payload, self.io_timeout_ms);
+        write_u32(&mut payload, self.io_timeout_ms);
         let reply = self.rpc()?.call(DEVICE_READSTB, &payload).await?;
         let mut cursor = XdrCursor::new(&reply);
         DeviceErrorCode::from(cursor.read_u32()?).ensure_ok()?;
@@ -370,8 +393,8 @@ impl DeviceClient {
         let mut payload = BytesMut::with_capacity(16);
         write_u32(&mut payload, self.link_id);
         write_u32(&mut payload, 0); // flags
-        write_u32(&mut payload, 10_000); // lock timeout
-        write_u32(&mut payload, 10_000); // io timeout
+        write_u32(&mut payload, self.io_timeout_ms); // lock timeout
+        write_u32(&mut payload, self.io_timeout_ms); // io timeout
         let reply = self.rpc()?.call(procedure, &payload).await?;
         let mut cursor = XdrCursor::new(&reply);
         DeviceErrorCode::from(cursor.read_u32()?).ensure_ok()?;
@@ -410,9 +433,31 @@ fn write_chunk_range(total_len: usize, offset: usize, max_recv_size: u32) -> (Ra
     (offset..end, end == total_len)
 }
 
+fn duration_to_vxi11_millis(value: Duration) -> DeviceResult<u32> {
+    if value.is_zero() {
+        return Err(DeviceError::Protocol(
+            "VXI-11 I/O timeout must be greater than zero",
+        ));
+    }
+
+    let millis = value.as_millis();
+    let rounded_millis = if value.subsec_nanos().is_multiple_of(1_000_000) {
+        millis
+    } else {
+        millis
+            .checked_add(1)
+            .ok_or(DeviceError::Protocol("VXI-11 I/O timeout is too large"))?
+    };
+    u32::try_from(rounded_millis)
+        .map_err(|_| DeviceError::Protocol("VXI-11 I/O timeout exceeds u32 milliseconds"))
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{DEVICE_READ, DEVICE_WRITE, DeviceClient, DeviceError, write_chunk_range};
+    use super::{
+        DEVICE_READ, DEVICE_READSTB, DEVICE_TRIGGER, DEVICE_WRITE, DeviceClient, DeviceError,
+        duration_to_vxi11_millis, write_chunk_range,
+    };
     use crate::rpc::RpcClient;
     use crate::xdr::{write_opaque, write_u32};
     use bytes::BytesMut;
@@ -454,16 +499,17 @@ mod tests {
         stream.write_all(&body).await.unwrap();
     }
 
+    async fn connect_test_rpc_with_timeout(
+        address: SocketAddr,
+        rpc_timeout: Duration,
+    ) -> RpcClient {
+        RpcClient::connect(address, 0x0607AF, 1, rpc_timeout, Duration::from_secs(1))
+            .await
+            .unwrap()
+    }
+
     async fn connect_test_rpc(address: SocketAddr) -> RpcClient {
-        RpcClient::connect(
-            address,
-            0x0607AF,
-            1,
-            Duration::from_secs(1),
-            Duration::from_secs(1),
-        )
-        .await
-        .unwrap()
+        connect_test_rpc_with_timeout(address, Duration::from_secs(1)).await
     }
 
     fn test_client(rpc: RpcClient, max_recv_size: u32) -> DeviceClient {
@@ -471,8 +517,95 @@ mod tests {
             rpc: Some(rpc),
             link_id: 7,
             max_recv_size,
+            io_timeout_ms: 10_000,
             io_incomplete: false,
         }
+    }
+
+    #[test]
+    fn vxi11_timeout_conversion_rounds_up_and_rejects_invalid_values() {
+        assert!(matches!(
+            duration_to_vxi11_millis(Duration::ZERO),
+            Err(DeviceError::Protocol(_))
+        ));
+        assert_eq!(
+            duration_to_vxi11_millis(Duration::from_nanos(1)).unwrap(),
+            1
+        );
+        assert_eq!(
+            duration_to_vxi11_millis(Duration::from_millis(1)).unwrap(),
+            1
+        );
+        assert_eq!(
+            duration_to_vxi11_millis(Duration::from_millis(1) + Duration::from_nanos(1)).unwrap(),
+            2
+        );
+        assert_eq!(
+            duration_to_vxi11_millis(Duration::from_millis(u64::from(u32::MAX))).unwrap(),
+            u32::MAX
+        );
+        assert!(matches!(
+            duration_to_vxi11_millis(Duration::from_millis(u64::from(u32::MAX) + 1)),
+            Err(DeviceError::Protocol(_))
+        ));
+    }
+
+    #[tokio::test]
+    async fn operation_timeout_updates_rpc_deadline_and_all_wire_timeout_fields() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+
+            let (xid, procedure, payload) = read_rpc_call(&mut stream).await;
+            assert_eq!(procedure, DEVICE_WRITE);
+            assert_eq!(u32::from_be_bytes(payload[4..8].try_into().unwrap()), 100);
+            assert_eq!(u32::from_be_bytes(payload[8..12].try_into().unwrap()), 100);
+            // This delay exceeds the RPC client's original 5 ms timeout. The
+            // reply succeeds only if set_io_timeout updated the RPC deadline.
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            let mut result = BytesMut::new();
+            write_u32(&mut result, 0);
+            write_u32(&mut result, 1);
+            send_rpc_reply(&mut stream, xid, &result).await;
+
+            let (xid, procedure, payload) = read_rpc_call(&mut stream).await;
+            assert_eq!(procedure, DEVICE_READ);
+            assert_eq!(u32::from_be_bytes(payload[8..12].try_into().unwrap()), 100);
+            assert_eq!(u32::from_be_bytes(payload[12..16].try_into().unwrap()), 100);
+            let mut result = BytesMut::new();
+            write_u32(&mut result, 0);
+            write_u32(&mut result, 4); // RX_END
+            write_opaque(&mut result, b"ok");
+            send_rpc_reply(&mut stream, xid, &result).await;
+
+            let (xid, procedure, payload) = read_rpc_call(&mut stream).await;
+            assert_eq!(procedure, DEVICE_READSTB);
+            assert_eq!(u32::from_be_bytes(payload[8..12].try_into().unwrap()), 100);
+            assert_eq!(u32::from_be_bytes(payload[12..16].try_into().unwrap()), 100);
+            let mut result = BytesMut::new();
+            write_u32(&mut result, 0);
+            write_u32(&mut result, 0x5a);
+            send_rpc_reply(&mut stream, xid, &result).await;
+
+            let (xid, procedure, payload) = read_rpc_call(&mut stream).await;
+            assert_eq!(procedure, DEVICE_TRIGGER);
+            assert_eq!(u32::from_be_bytes(payload[8..12].try_into().unwrap()), 100);
+            assert_eq!(u32::from_be_bytes(payload[12..16].try_into().unwrap()), 100);
+            let mut result = BytesMut::new();
+            write_u32(&mut result, 0);
+            send_rpc_reply(&mut stream, xid, &result).await;
+        });
+
+        let rpc = connect_test_rpc_with_timeout(address, Duration::from_millis(5)).await;
+        let mut client = test_client(rpc, 4);
+        client.set_io_timeout(Duration::from_millis(100)).unwrap();
+        assert_eq!(client.write(b"x").await.unwrap(), 1);
+        assert_eq!(client.read(16).await.unwrap(), b"ok");
+        assert_eq!(client.read_stb().await.unwrap(), 0x5a);
+        client.trigger().await.unwrap();
+        client.rpc.take();
+        server.await.unwrap();
     }
 
     #[test]
