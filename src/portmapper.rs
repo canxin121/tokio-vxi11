@@ -5,7 +5,7 @@ use tokio::net::lookup_host;
 use tokio::time::timeout;
 
 use crate::rpc::{RpcClient, RpcError};
-use crate::xdr::{write_u32, XdrCursor};
+use crate::xdr::{XdrCursor, write_u32};
 
 const PORTMAPPER_PROG: u32 = 100_000;
 const PORTMAPPER_VERS: u32 = 2;
@@ -44,14 +44,9 @@ impl PortMapperClient {
         let mut addrs = timeout(overall_timeout, lookup_host((host, PORTMAPPER_PORT)))
             .await
             .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "portmapper DNS lookup timed out",
-                )
+                io::Error::new(io::ErrorKind::TimedOut, "portmapper DNS lookup timed out")
             })??;
-        let addr = addrs
-            .next()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no address"))?;
+        let addr = addrs.next().ok_or_else(|| io::Error::other("no address"))?;
         let rpc = RpcClient::connect(
             addr,
             PORTMAPPER_PROG,
@@ -71,6 +66,16 @@ impl PortMapperClient {
         write_u32(&mut buf, mapping.port);
         let payload = self.rpc.call(PMAPPROC_GETPORT, &buf).await?;
         let mut cursor = XdrCursor::new(&payload);
-        Ok(cursor.read_u32()? as u16)
+        let port = cursor.read_u32()?;
+        if port == 0 {
+            return Err(RpcError::ProgramUnavailable);
+        }
+        u16::try_from(port).map_err(|_| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("portmapper returned invalid TCP port {port}"),
+            )
+            .into()
+        })
     }
 }

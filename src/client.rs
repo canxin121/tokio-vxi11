@@ -1,9 +1,14 @@
 use crate::portmapper::{Mapping, PortMapperClient};
 use crate::rpc::{RpcClient, RpcError};
-use crate::xdr::{write_bool, write_i32, write_opaque, write_string, write_u32, XdrCursor};
+use crate::xdr::{XdrCursor, write_bool, write_i32, write_opaque, write_string, write_u32};
 use bytes::BytesMut;
-use std::{io, time::Duration};
-use tokio::{net::lookup_host, task, time::timeout};
+use std::{
+    io,
+    ops::Range,
+    sync::atomic::{AtomicU32, Ordering},
+    time::Duration,
+};
+use tokio::{net::lookup_host, time::timeout};
 
 const DEVICE_CORE: u32 = 0x0607AF;
 const DEVICE_CORE_VERSION: u32 = 1;
@@ -17,6 +22,16 @@ const DEVICE_CLEAR: u32 = 15;
 const DEVICE_REMOTE: u32 = 16;
 const DEVICE_LOCAL: u32 = 17;
 const DESTROY_LINK: u32 = 23;
+
+const OP_FLAG_END: u32 = 8;
+const RX_CHR: u32 = 2;
+const RX_END: u32 = 4;
+
+// Several instruments advertise very large receive sizes.  Capping individual
+// RPC records keeps allocations bounded while still honoring smaller device
+// limits.  This is the same upper bound used by python-vxi11 and async-vxi11.
+const MAX_RECV_SIZE_CAP: u32 = 1024 * 1024;
+const MAX_READ_CHUNK: u32 = 1024 * 1024;
 
 #[derive(Debug, Clone, Copy, thiserror::Error, PartialEq, Eq)]
 #[repr(u32)]
@@ -86,6 +101,10 @@ pub enum DeviceError {
     Device(DeviceErrorCode),
     #[error("protocol error: {0}")]
     Protocol(&'static str),
+    #[error("device accepted only {actual} of {expected} bytes")]
+    IncompleteWrite { expected: u32, actual: u32 },
+    #[error("device response exceeded the caller's {limit}-byte limit")]
+    ResponseTooLarge { limit: u32 },
     #[error("io error: {0}")]
     Io(#[from] io::Error),
 }
@@ -105,11 +124,20 @@ impl DeviceErrorCode {
 pub struct DeviceClient {
     rpc: Option<RpcClient>,
     link_id: u32,
+    max_recv_size: u32,
+    io_incomplete: bool,
 }
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(5);
+static NEXT_CLIENT_ID: AtomicU32 = AtomicU32::new(0x1234);
 
 impl DeviceClient {
+    /// Maximum DEVICE_WRITE data chunk accepted by the instrument for this
+    /// link, after applying the client's defensive cap.
+    pub fn max_recv_size(&self) -> u32 {
+        self.max_recv_size
+    }
+
     pub async fn connect(host: &str, device: &str) -> DeviceResult<Self> {
         Self::connect_with_timeout(host, device, DEFAULT_TIMEOUT).await
     }
@@ -120,17 +148,16 @@ impl DeviceClient {
         overall_timeout: Duration,
     ) -> DeviceResult<Self> {
         let mut pm = PortMapperClient::connect_with_timeout(host, overall_timeout).await?;
-        let port = pm.get_port(Mapping::tcp(DEVICE_CORE, DEVICE_CORE_VERSION)).await?;
+        let port = pm
+            .get_port(Mapping::tcp(DEVICE_CORE, DEVICE_CORE_VERSION))
+            .await?;
 
         let mut addrs = timeout(overall_timeout, lookup_host((host, port)))
             .await
             .map_err(|_| {
-                io::Error::new(
-                    io::ErrorKind::TimedOut,
-                    "device DNS lookup timed out",
-                )
+                io::Error::new(io::ErrorKind::TimedOut, "device DNS lookup timed out")
             })??;
-        let addr = addrs.next().ok_or_else(|| io::Error::new(io::ErrorKind::Other, "no address"))?;
+        let addr = addrs.next().ok_or_else(|| io::Error::other("no address"))?;
         let mut rpc = RpcClient::connect(
             addr,
             DEVICE_CORE,
@@ -141,7 +168,10 @@ impl DeviceClient {
         .await?;
 
         let mut payload = BytesMut::with_capacity(64);
-        write_i32(&mut payload, 0x1234); // client id
+        write_i32(
+            &mut payload,
+            NEXT_CLIENT_ID.fetch_add(1, Ordering::Relaxed) as i32,
+        ); // client id
         write_bool(&mut payload, false); // lock device
         write_u32(&mut payload, 10_000); // lock timeout
         write_string(&mut payload, device);
@@ -151,11 +181,18 @@ impl DeviceClient {
         DeviceErrorCode::from(cursor.read_u32()?).ensure_ok()?;
         let link_id = cursor.read_u32()?;
         cursor.read_u32()?; // abort port
-        cursor.read_u32()?; // max recv size
+        let max_recv_size = cursor.read_u32()?.min(MAX_RECV_SIZE_CAP);
+        if max_recv_size == 0 {
+            return Err(DeviceError::Protocol(
+                "create-link returned a zero max receive size",
+            ));
+        }
 
         Ok(Self {
             rpc: Some(rpc),
             link_id,
+            max_recv_size,
+            io_incomplete: false,
         })
     }
 
@@ -167,10 +204,8 @@ impl DeviceClient {
 
     pub async fn close(&mut self) -> DeviceResult<()> {
         if let Some(mut rpc) = self.rpc.take() {
-            let mut payload = BytesMut::with_capacity(12);
+            let mut payload = BytesMut::with_capacity(4);
             write_u32(&mut payload, self.link_id);
-            write_u32(&mut payload, 0);
-            write_u32(&mut payload, 0);
             let reply = rpc.call(DESTROY_LINK, &payload).await?;
             let mut cursor = XdrCursor::new(&reply);
             DeviceErrorCode::from(cursor.read_u32()?).ensure_ok()?;
@@ -178,15 +213,55 @@ impl DeviceClient {
         Ok(())
     }
 
+    /// Write one complete VXI-11 device message.
+    ///
+    /// Data is split at the `maxRecvSize` negotiated by create-link, and END
+    /// is set only on the final block. If this future is cancelled or any
+    /// block fails, the client must be closed/reconnected before reuse.
     pub async fn write(&mut self, data: &[u8]) -> DeviceResult<u32> {
+        self.ensure_no_incomplete_io()?;
+        let total_len = u32::try_from(data.len())
+            .map_err(|_| DeviceError::Protocol("write is larger than u32::MAX"))?;
+
+        // Keep the whole multi-block VXI-11 message cancellation-safe. If the
+        // future is dropped between chunks, later operations must reconnect.
+        self.io_incomplete = true;
+
+        // Even an empty write is a complete VXI-11 message and must carry END.
+        if data.is_empty() {
+            self.write_chunk(data, true).await?;
+            self.io_incomplete = false;
+            return Ok(0);
+        }
+
+        let mut offset = 0;
+        while offset < data.len() {
+            let (range, is_last) = write_chunk_range(data.len(), offset, self.max_recv_size);
+            let chunk_len = u32::try_from(range.len())
+                .map_err(|_| DeviceError::Protocol("write chunk is larger than u32::MAX"))?;
+            let written = self.write_chunk(&data[range.clone()], is_last).await?;
+            if written != chunk_len {
+                return Err(DeviceError::IncompleteWrite {
+                    expected: chunk_len,
+                    actual: written,
+                });
+            }
+            offset = range.end;
+        }
+
+        self.io_incomplete = false;
+        Ok(total_len)
+    }
+
+    async fn write_chunk(&mut self, data: &[u8], is_last: bool) -> DeviceResult<u32> {
         let mut payload = BytesMut::with_capacity(32 + data.len());
         write_u32(&mut payload, self.link_id);
         write_u32(&mut payload, 10_000); // io timeout
         write_u32(&mut payload, 10_000); // lock timeout
-        // Set OP_FLAG_END on this write so that the
-        // instrument sees a complete message, matching
-        // the behavior of common VXI-11 clients.
-        write_u32(&mut payload, 8); // flags (OP_FLAG_END)
+        // Only the final block completes the VXI-11 message.  Marking every
+        // block END makes an arbitrary-wave upload look like many independent
+        // (and mostly malformed) SCPI commands to the instrument.
+        write_u32(&mut payload, if is_last { OP_FLAG_END } else { 0 });
         write_opaque(&mut payload, data);
 
         let reply = self.rpc()?.call(DEVICE_WRITE, &payload).await?;
@@ -195,24 +270,74 @@ impl DeviceClient {
         Ok(cursor.read_u32()?)
     }
 
+    /// Read one complete VXI-11 device response, up to `max_len` total bytes.
+    ///
+    /// Multiple device-read calls are issued until RX_END/RX_CHR. A response
+    /// larger than `max_len` is drained before `ResponseTooLarge` is returned,
+    /// preserving transaction alignment. A failed/cancelled partial read
+    /// makes the client non-reusable.
     pub async fn read(&mut self, max_len: u32) -> DeviceResult<Vec<u8>> {
-        let mut payload = BytesMut::with_capacity(32);
-        write_u32(&mut payload, self.link_id);
-        write_u32(&mut payload, max_len);
-        write_u32(&mut payload, 10_000);
-        write_u32(&mut payload, 10_000);
-        write_u32(&mut payload, 0);
-        payload.extend_from_slice(&[0, 0, 0, 0]); // term char
+        self.ensure_no_incomplete_io()?;
+        if max_len == 0 {
+            return Err(DeviceError::Protocol(
+                "read limit must be greater than zero",
+            ));
+        }
 
-        let reply = self.rpc()?.call(DEVICE_READ, &payload).await?;
-        let mut cursor = XdrCursor::new(&reply);
-        DeviceErrorCode::from(cursor.read_u32()?).ensure_ok()?;
-        cursor.read_u32()?; // reason
-        let data = cursor.read_bytes()?;
-        Ok(data)
+        let request_size = max_len.min(MAX_READ_CHUNK);
+        let mut result = Vec::new();
+        let mut received = 0_u64;
+        let mut overflowed = false;
+        // Leave this set on error or cancellation. A partial VXI-11 response
+        // must never be mistaken for the reply to a later command.
+        self.io_incomplete = true;
+
+        loop {
+            let mut payload = BytesMut::with_capacity(32);
+            write_u32(&mut payload, self.link_id);
+            write_u32(&mut payload, request_size);
+            write_u32(&mut payload, 10_000);
+            write_u32(&mut payload, 10_000);
+            write_u32(&mut payload, 0);
+            write_u32(&mut payload, 0); // term char
+
+            let reply = self.rpc()?.call(DEVICE_READ, &payload).await?;
+            let mut cursor = XdrCursor::new(&reply);
+            DeviceErrorCode::from(cursor.read_u32()?).ensure_ok()?;
+            let reason = cursor.read_u32()?;
+            let data = cursor.read_bytes()?;
+
+            received = received
+                .checked_add(data.len() as u64)
+                .ok_or(DeviceError::Protocol("device response length overflow"))?;
+            if received <= u64::from(max_len) {
+                result.extend_from_slice(&data);
+            } else {
+                // Keep draining until END/CHR so a too-large response cannot be
+                // mistaken for the next query's reply and desynchronize SCPI.
+                overflowed = true;
+            }
+
+            if reason & (RX_END | RX_CHR) != 0 {
+                self.io_incomplete = false;
+                break;
+            }
+            if data.is_empty() {
+                return Err(DeviceError::Protocol(
+                    "device returned no data without an END/CHR read reason",
+                ));
+            }
+        }
+
+        if overflowed {
+            Err(DeviceError::ResponseTooLarge { limit: max_len })
+        } else {
+            Ok(result)
+        }
     }
 
     pub async fn read_stb(&mut self) -> DeviceResult<u8> {
+        self.ensure_no_incomplete_io()?;
         let mut payload = BytesMut::with_capacity(16);
         write_u32(&mut payload, self.link_id);
         write_u32(&mut payload, 0);
@@ -241,6 +366,7 @@ impl DeviceClient {
     }
 
     async fn generic_command(&mut self, procedure: u32) -> DeviceResult<()> {
+        self.ensure_no_incomplete_io()?;
         let mut payload = BytesMut::with_capacity(16);
         write_u32(&mut payload, self.link_id);
         write_u32(&mut payload, 0); // flags
@@ -251,19 +377,272 @@ impl DeviceClient {
         DeviceErrorCode::from(cursor.read_u32()?).ensure_ok()?;
         Ok(())
     }
+
+    fn ensure_no_incomplete_io(&self) -> DeviceResult<()> {
+        if self.io_incomplete {
+            Err(DeviceError::Protocol(
+                "a previous write/read failed or was cancelled before END; reconnect before issuing another operation",
+            ))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 impl Drop for DeviceClient {
     fn drop(&mut self) {
         if let Some(mut rpc) = self.rpc.take() {
             let link = self.link_id;
-            task::spawn(async move {
-                let mut payload = BytesMut::with_capacity(12);
+            let Ok(handle) = tokio::runtime::Handle::try_current() else {
+                return;
+            };
+            handle.spawn(async move {
+                let mut payload = BytesMut::with_capacity(4);
                 write_u32(&mut payload, link);
-                write_u32(&mut payload, 0);
-                write_u32(&mut payload, 0);
                 let _ = rpc.call(DESTROY_LINK, &payload).await;
             });
         }
+    }
+}
+
+fn write_chunk_range(total_len: usize, offset: usize, max_recv_size: u32) -> (Range<usize>, bool) {
+    let end = offset.saturating_add(max_recv_size as usize).min(total_len);
+    (offset..end, end == total_len)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEVICE_READ, DEVICE_WRITE, DeviceClient, DeviceError, write_chunk_range};
+    use crate::rpc::RpcClient;
+    use crate::xdr::{write_opaque, write_u32};
+    use bytes::BytesMut;
+    use std::net::SocketAddr;
+    use std::time::Duration;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::{TcpListener, TcpStream};
+
+    async fn read_rpc_call(stream: &mut TcpStream) -> (u32, u32, Vec<u8>) {
+        let mut header = [0_u8; 4];
+        stream.read_exact(&mut header).await.unwrap();
+        let marker = u32::from_be_bytes(header);
+        assert_ne!(
+            marker & 0x8000_0000,
+            0,
+            "test client sends one RPC fragment"
+        );
+        let mut body = vec![0_u8; (marker & 0x7fff_ffff) as usize];
+        stream.read_exact(&mut body).await.unwrap();
+        assert!(body.len() >= 40);
+        let xid = u32::from_be_bytes(body[0..4].try_into().unwrap());
+        let procedure = u32::from_be_bytes(body[20..24].try_into().unwrap());
+        (xid, procedure, body[40..].to_vec())
+    }
+
+    async fn send_rpc_reply(stream: &mut TcpStream, xid: u32, result: &[u8]) {
+        let mut body = BytesMut::new();
+        write_u32(&mut body, xid);
+        write_u32(&mut body, 1); // REPLY
+        write_u32(&mut body, 0); // MSG_ACCEPTED
+        write_u32(&mut body, 0); // verifier flavor
+        write_u32(&mut body, 0); // verifier length
+        write_u32(&mut body, 0); // SUCCESS
+        body.extend_from_slice(result);
+
+        let mut header = BytesMut::new();
+        write_u32(&mut header, 0x8000_0000 | body.len() as u32);
+        stream.write_all(&header).await.unwrap();
+        stream.write_all(&body).await.unwrap();
+    }
+
+    async fn connect_test_rpc(address: SocketAddr) -> RpcClient {
+        RpcClient::connect(
+            address,
+            0x0607AF,
+            1,
+            Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .await
+        .unwrap()
+    }
+
+    fn test_client(rpc: RpcClient, max_recv_size: u32) -> DeviceClient {
+        DeviceClient {
+            rpc: Some(rpc),
+            link_id: 7,
+            max_recv_size,
+            io_incomplete: false,
+        }
+    }
+
+    #[test]
+    fn write_chunks_mark_only_the_final_block_as_last() {
+        let (first, first_is_last) = write_chunk_range(10, 0, 4);
+        let (second, second_is_last) = write_chunk_range(10, first.end, 4);
+        let (third, third_is_last) = write_chunk_range(10, second.end, 4);
+
+        assert_eq!(first, 0..4);
+        assert!(!first_is_last);
+        assert_eq!(second, 4..8);
+        assert!(!second_is_last);
+        assert_eq!(third, 8..10);
+        assert!(third_is_last);
+    }
+
+    #[test]
+    fn a_short_write_is_one_final_block() {
+        let (range, is_last) = write_chunk_range(3, 0, 1024);
+        assert_eq!(range, 0..3);
+        assert!(is_last);
+    }
+
+    #[tokio::test]
+    async fn device_write_uses_negotiated_chunks_and_end_only_on_last_rpc() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut calls = Vec::new();
+            for _ in 0..3 {
+                let (xid, procedure, payload) = read_rpc_call(&mut stream).await;
+                assert_eq!(procedure, DEVICE_WRITE);
+                let flags = u32::from_be_bytes(payload[12..16].try_into().unwrap());
+                let len = u32::from_be_bytes(payload[16..20].try_into().unwrap()) as usize;
+                let data = payload[20..20 + len].to_vec();
+                calls.push((flags, data.clone()));
+
+                let mut result = BytesMut::new();
+                write_u32(&mut result, 0); // device error
+                write_u32(&mut result, len as u32);
+                send_rpc_reply(&mut stream, xid, &result).await;
+            }
+            calls
+        });
+
+        let rpc = connect_test_rpc(address).await;
+        let mut client = test_client(rpc, 4);
+        assert_eq!(client.write(b"abcdefghij").await.unwrap(), 10);
+        client.rpc.take();
+
+        let calls = server.await.unwrap();
+        assert_eq!(
+            calls,
+            vec![
+                (0, b"abcd".to_vec()),
+                (0, b"efgh".to_vec()),
+                (8, b"ij".to_vec()),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn device_read_collects_until_end_reason() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for (reason, data) in [(1_u32, b"abcd".as_slice()), (4, b"ef".as_slice())] {
+                let (xid, procedure, _) = read_rpc_call(&mut stream).await;
+                assert_eq!(procedure, DEVICE_READ);
+                let mut result = BytesMut::new();
+                write_u32(&mut result, 0); // device error
+                write_u32(&mut result, reason);
+                write_opaque(&mut result, data);
+                send_rpc_reply(&mut stream, xid, &result).await;
+            }
+        });
+
+        let rpc = connect_test_rpc(address).await;
+        let mut client = test_client(rpc, 4);
+        assert_eq!(client.read(10).await.unwrap(), b"abcdef");
+        assert!(!client.io_incomplete);
+        client.rpc.take();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn oversized_read_is_drained_before_returning_an_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            for (reason, data) in [(1_u32, b"abcd".as_slice()), (4, b"ef".as_slice())] {
+                let (xid, _, _) = read_rpc_call(&mut stream).await;
+                let mut result = BytesMut::new();
+                write_u32(&mut result, 0);
+                write_u32(&mut result, reason);
+                write_opaque(&mut result, data);
+                send_rpc_reply(&mut stream, xid, &result).await;
+            }
+        });
+
+        let rpc = connect_test_rpc(address).await;
+        let mut client = test_client(rpc, 4);
+        assert!(matches!(
+            client.read(4).await,
+            Err(DeviceError::ResponseTooLarge { limit: 4 })
+        ));
+        assert!(!client.io_incomplete, "END was consumed despite overflow");
+        client.rpc.take();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_read_prevents_session_reuse() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let _ = read_rpc_call(&mut stream).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let rpc = connect_test_rpc(address).await;
+        let mut client = test_client(rpc, 4);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), client.read(10))
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            client.write(b"next").await,
+            Err(DeviceError::Protocol(_))
+        ));
+        client.rpc.take();
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn cancelled_multiblock_write_prevents_session_reuse() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+
+            let (first_xid, first_procedure, first_payload) = read_rpc_call(&mut stream).await;
+            assert_eq!(first_procedure, DEVICE_WRITE);
+            let first_len = u32::from_be_bytes(first_payload[16..20].try_into().unwrap());
+            let mut result = BytesMut::new();
+            write_u32(&mut result, 0);
+            write_u32(&mut result, first_len);
+            send_rpc_reply(&mut stream, first_xid, &result).await;
+
+            let _second_call = read_rpc_call(&mut stream).await;
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        });
+
+        let rpc = connect_test_rpc(address).await;
+        let mut client = test_client(rpc, 4);
+        assert!(
+            tokio::time::timeout(Duration::from_millis(5), client.write(b"abcdefghij"))
+                .await
+                .is_err()
+        );
+        assert!(matches!(
+            client.write(b"next").await,
+            Err(DeviceError::Protocol(_))
+        ));
+        client.rpc.take();
+        server.await.unwrap();
     }
 }

@@ -43,7 +43,10 @@ impl<'a> XdrCursor<'a> {
 
     fn ensure(&self, count: usize) -> io::Result<()> {
         if self.pos + count > self.data.len() {
-            Err(io::Error::new(io::ErrorKind::UnexpectedEof, "truncated XDR payload"))
+            Err(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "truncated XDR payload",
+            ))
         } else {
             Ok(())
         }
@@ -58,6 +61,13 @@ impl<'a> XdrCursor<'a> {
 
     pub fn read_bytes(&mut self) -> io::Result<Vec<u8>> {
         let len = self.read_u32()? as usize;
+        self.read_fixed_opaque(len)
+    }
+
+    /// Read an XDR opaque value whose length prefix was decoded by the caller.
+    /// This is needed for structures such as RPC `opaque_auth`, where flavor
+    /// and length are separate fields followed by padded bytes.
+    pub fn read_fixed_opaque(&mut self, len: usize) -> io::Result<Vec<u8>> {
         self.ensure(len)?;
         let bytes = self.data[self.pos..self.pos + len].to_vec();
         self.pos += len;
@@ -69,5 +79,18 @@ impl<'a> XdrCursor<'a> {
 
     pub fn remaining(&self) -> &'a [u8] {
         &self.data[self.pos..]
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::XdrCursor;
+
+    #[test]
+    fn fixed_opaque_consumes_padding_without_a_second_length() {
+        let data = [0xAA, 0xBB, 0xCC, 0, 0, 0, 0, 7];
+        let mut cursor = XdrCursor::new(&data);
+        assert_eq!(cursor.read_fixed_opaque(3).unwrap(), [0xAA, 0xBB, 0xCC]);
+        assert_eq!(cursor.read_u32().unwrap(), 7);
     }
 }
